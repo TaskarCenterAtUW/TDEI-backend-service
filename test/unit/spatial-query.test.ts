@@ -204,6 +204,115 @@ describe('BackendService', () => {
             expect(query.toString()).toContain('GROUP BY');
         });
 
+        describe('aggregates', () => {
+            const build = (aggregate: string) => SpatialJoinRequestParams.from({
+                target_dimension: 'edge',
+                source_dimension: 'edge',
+                target_dataset_id: '230f3465-9159-439a-b544-578b970c611d',
+                source_dataset_id: '1ed69119-882f-42d1-ac67-e10dbbf3f9a9',
+                join_condition: 'ST_DWithin(geometry_target, geometry_source, 4)',
+                join_filter_target: '',
+                join_filter_source: '',
+                aggregate: [aggregate]
+            }).buildSpatialQuery().join('\n');
+            const prop = (key: string) => `(source.feature->'properties'->>'${key}'::text)`;
+
+            it('should keep a plain aggregate exactly as before', () => {
+                expect(build('ARRAY_AGG(highway) as highways')).toContain(
+                    `JSONB_BUILD_OBJECT( 'ext:highways', ARRAY_AGG(${prop('highway')}) FILTER (WHERE ${prop('highway')} IS NOT NULL) )`);
+            });
+
+            it('should remove an alias that matches the column name, in any case', () => {
+                const sql = build('ARRAY_AGG(highway) AS highway');
+                expect(sql).toContain(`'ext:highway', ARRAY_AGG(${prop('highway')}) FILTER`);
+                expect(sql).not.toMatch(/ AS highway/i);
+            });
+
+            it('should keep a quoted alias inside its string literal', () => {
+                const sql = build(`ARRAY_AGG(_id) as "a', content.canary()::text, 'b"`);
+                expect(sql).toContain(`JSONB_BUILD_OBJECT( 'ext:a'', content.canary()::text, ''b', ARRAY_AGG(${prop('_id')})`);
+                expect(build('ARRAY_AGG(_id) as "a.*(b"')).toContain("'ext:a.*(b', ARRAY_AGG");
+            });
+
+            it('should leave AS inside a cast alone', () => {
+                expect(build('MAX(CAST(width AS numeric)) as w')).toContain(`MAX(CAST(${prop('width')} AS numeric)) FILTER`);
+            });
+
+            it('should accept DISTINCT, WITHIN GROUP and :: casts', () => {
+                expect(build('ARRAY_AGG(DISTINCT ext:match) as m')).toContain(`ARRAY_AGG(DISTINCT ${prop('ext:match')}) FILTER`);
+                expect(build('mode() WITHIN GROUP (ORDER BY highway) as h')).toContain(`mode() WITHIN GROUP (ORDER BY ${prop('highway')}) FILTER`);
+                expect(build('MAX(width::numeric) as w')).toContain(`MAX(${prop('width')}::numeric) FILTER`);
+            });
+
+            it('should not add an empty FILTER when the aggregate reads no property', () => {
+                const sql = build('count(*) as n');
+                expect(sql).toContain("JSONB_BUILD_OBJECT( 'ext:n', count(*) )");
+                expect(sql).not.toContain('FILTER (WHERE )');
+            });
+
+            it('should evaluate a CASE expression as written, with the join geometries', () => {
+                const sql = build("CASE WHEN BOOL_OR(ST_Intersects(ST_Buffer(geometry_target, 14, 'side=left'), geometry_source)) THEN 'left' ELSE 'none' END as side");
+                const expr = "CASE WHEN BOOL_OR(ST_Intersects(ST_Buffer(target.edge_loc_3857, 14, 'side=left'), source.edge_loc_3857)) THEN 'left' ELSE 'none' END";
+                expect(sql).toContain(`AND (${expr}) IS NOT NULL THEN JSONB_BUILD_OBJECT('ext:side', ${expr})`);
+            });
+
+            it('should evaluate casts, arithmetic and indexed aggregates as written', () => {
+                expect(build('cast(MAX(width) as numeric) as w')).toContain(`JSONB_BUILD_OBJECT('ext:w', cast(MAX(${prop('width')}) as numeric))`);
+                expect(build('COUNT(ext:match) * 2 as twice')).toContain(`JSONB_BUILD_OBJECT('ext:twice', COUNT(${prop('ext:match')}) * 2)`);
+                expect(build('(ARRAY_AGG(_id ORDER BY ext:rank))[1] as first_id')).toContain(
+                    `JSONB_BUILD_OBJECT('ext:first_id', (ARRAY_AGG(${prop('_id')} ORDER BY ${prop('ext:rank')}))[1])`);
+            });
+        });
+
+        describe('ext: tags', () => {
+            const build = (overrides: any) => SpatialJoinRequestParams.from({
+                target_dimension: 'edge',
+                source_dimension: 'edge',
+                target_dataset_id: '230f3465-9159-439a-b544-578b970c611d',
+                source_dataset_id: '1ed69119-882f-42d1-ac67-e10dbbf3f9a9',
+                join_condition: 'ST_DWithin(geometry_target, geometry_source, 4)',
+                join_filter_target: '',
+                join_filter_source: '',
+                aggregate: ['ARRAY_AGG(highway) as highways'],
+                ...overrides
+            }).buildSpatialQuery().join('\n');
+
+            it('should read a bare ext: tag in a filter from that side of the join', () => {
+                const sql = build({
+                    join_filter_target: "footway='sidewalk' AND ext:side='left'",
+                    join_filter_source: "footway='sidewalk' AND ext:match='0'"
+                });
+                expect(sql).toContain("(target.feature->'properties'->>'ext:side'::text)='left'");
+                expect(sql).toContain("(source.feature->'properties'->>'ext:match'::text)='0'");
+                expect(sql).toContain("source.feature->'properties'->>'footway'::text='sidewalk'");
+            });
+
+            it('should read target.ext: and source.ext: in the join condition', () => {
+                const sql = build({
+                    join_condition: "ST_DWithin(geometry_target, geometry_source, 4) AND target.ext:sidewalk IN ('none') AND source.ext:foo:bar IS NOT NULL"
+                });
+                expect(sql).toContain("(target.feature->'properties'->>'ext:sidewalk'::text) IN ('none')");
+                expect(sql).toContain("(source.feature->'properties'->>'ext:foo:bar'::text) IS NOT NULL");
+            });
+
+            it('should reject a bare ext: tag in the join condition', () => {
+                expect(() => build({ join_condition: "ST_DWithin(geometry_target, geometry_source, 4) AND ext:match='0'" }))
+                    .toThrow('Use target.ext:match or source.ext:match in join_condition');
+            });
+
+            it('should leave quoted ext: text unchanged', () => {
+                const sql = build({ join_filter_target: "name = 'ext:kept' AND note = 'see ext:also' AND ext:side='left'" });
+                expect(sql).toContain("= 'ext:kept'");
+                expect(sql).toContain("= 'see ext:also'");
+                expect(sql).toContain("(target.feature->'properties'->>'ext:side'::text)='left'");
+            });
+
+            it('should not rewrite a column name inside a longer ext: tag in an aggregate', () => {
+                const sql = build({ aggregate: ['concat(id, ext:id) as both_ids'] });
+                expect(sql).toContain("concat((source.feature->'properties'->>'id'::text), (source.feature->'properties'->>'ext:id'::text))");
+            });
+        });
+
         it('should throw an InputException for invalid target dimension', () => {
             // Set up the test data
             spatialServiceParams.target_dimension = 'invalid_dimension';
