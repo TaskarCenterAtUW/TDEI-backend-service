@@ -293,7 +293,7 @@ export enum AssignmentMethod {
     SHARED = "shared" // one to many logic
 }
 
-export interface AttributeDetails { alias: string, column: string[], aggregate?: string }
+export interface AttributeDetails { alias: string, column: string[], aggregate?: string, isExpression?: boolean }
 
 export class SpatialJoinRequestParams extends AbstractDomainEntity {
 
@@ -329,7 +329,22 @@ export class SpatialJoinRequestParams extends AbstractDomainEntity {
         }
     }
 
+    /**
+     * Rewrites OSW extension tags (ext:<key>) to the feature property that holds them.
+     * target.ext:<key> or source.ext:<key> picks a side; a bare ext:<key> reads defaultAlias.
+     * Text inside quoted values, such as 'see ext:x', is left alone.
+     */
+    private resolveExtTags(sql: string, defaultAlias?: string): string {
+        return sql.replace(/(?<![\w'".:])(?:(target|source)\.)?(ext:\w+(?::\w+)*)/gi, (match, alias, key, offset) => {
+            if ((sql.slice(0, offset).match(/'/g) ?? []).length % 2) return match; // inside a quoted value
+            const side = alias?.toLowerCase() ?? defaultAlias;
+            if (!side) throw new InputException(`Use target.${key} or source.${key} in join_condition`);
+            return `(${side}.feature->'properties'->>'${key}'::text)`;
+        });
+    }
+
     private prefixColumns(query: string, prefix: string, isExtensionFile: boolean): string {
+        query = this.resolveExtTags(query, prefix);
         // Regular expression to match column names (assuming column names are word characters)
         const columnPattern = /\b(?!geometry_target\b)(?!geometry_source\b)(\w+)\b(?=\s*(=|!=|>|<|>=|<=))/g;
 
@@ -384,8 +399,11 @@ export class SpatialJoinRequestParams extends AbstractDomainEntity {
         try {
             if (this.aggregate?.length) {
                 aggregate_compiled = this.aggregate.map((aggregate) => {
-                    const { alias, column, aggregate: modifiedAggregate } = this.replaceColumnNamesFromAggregate(aggregate);
-                    return { alias, column, aggregate: modifiedAggregate };
+                    const { alias, column, aggregate: modifiedAggregate, isExpression } = this.replaceColumnNamesFromAggregate(aggregate);
+                    const withGeometry = modifiedAggregate
+                        .replace(/\bgeometry_target\b/g, meta.transform_geometry_target)
+                        .replace(/\bgeometry_source\b/g, meta.transform_geometry_source);
+                    return { alias, column, aggregate: withGeometry, isExpression };
                 });
             }
         } catch (error) {
@@ -408,7 +426,7 @@ export class SpatialJoinRequestParams extends AbstractDomainEntity {
         const group_by = `${meta.target_select_required_fields}, target.feature::jsonb`;
 
         // Transform the join geometry conditionally
-        let join_condition_compiled = this.join_condition.replace(/geometry_target/g, meta.transform_geometry_target);
+        let join_condition_compiled = this.resolveExtTags(this.join_condition).replace(/geometry_target/g, meta.transform_geometry_target);
         join_condition_compiled = join_condition_compiled.replace(/geometry_source/g, meta.transform_geometry_source);
 
         // Source id column, used as the tie-breaker wherever candidates are ranked by distance:
@@ -730,8 +748,24 @@ export class SpatialJoinRequestParams extends AbstractDomainEntity {
                 const columns = Array.isArray(attr.column) ? attr.column : [attr.column];
                 const notNullClause = columns.map(col => `${col} IS NOT NULL`).join(' AND ');
 
-                const sourceGate = `COUNT(${sourceJoinKey}) FILTER (WHERE ${notNullClause}) > 0`;
                 const targetGate = filterTarget ? `BOOL_OR(${filterTarget})` : 'TRUE';
+
+                // Expressions (see replaceColumnNamesFromAggregate) are evaluated as written,
+                // and the tag is written only when they produce a value.
+                if (attr.isExpression) {
+                    return `
+        CASE
+          WHEN ${targetGate}
+           AND (${attr.aggregate}) IS NOT NULL
+          THEN JSONB_BUILD_OBJECT('ext:${attr.alias}', ${attr.aggregate})
+          ELSE '{}'::jsonb
+        END
+      `;
+                }
+
+                // Skip NULLs the LEFT JOIN brings in. An aggregate that reads no property, such as count(*), has nothing to filter.
+                const filter = notNullClause ? ` FILTER (WHERE ${notNullClause})` : '';
+                const sourceGate = `COUNT(${sourceJoinKey})${filter} > 0`;
 
                 return `
         CASE
@@ -739,7 +773,7 @@ export class SpatialJoinRequestParams extends AbstractDomainEntity {
            AND ${sourceGate}
           THEN JSONB_BUILD_OBJECT(
             'ext:${attr.alias}',
-            ${attr.aggregate} FILTER (WHERE ${notNullClause})
+            ${attr.aggregate}${filter}
           )
           ELSE '{}'::jsonb
         END
@@ -754,18 +788,33 @@ export class SpatialJoinRequestParams extends AbstractDomainEntity {
      * @param aggregate - The aggregate to be modified.
      * @returns An object containing the modified aggregate, alias, and column.
      */
-    replaceColumnNamesFromAggregate(aggregate: string): { alias: string, column: string[], aggregate: string } {
-        const parsedQuery = parser.astify(`SELECT ${aggregate} FROM dummy_table`);
-        let alias_name = '';
+    replaceColumnNamesFromAggregate(aggregate: string): { alias: string, column: string[], aggregate: string, isExpression: boolean } {
+        // The PostgreSQL dialect reads DISTINCT, WITHIN GROUP and :: casts; the default dialect is kept as a
+        // fallback so everything that parsed before still parses. ext: tags get a parser-safe name for the parse only.
+        const parsable = `SELECT ${aggregate.replace(/\bext:\w+(?::\w+)*/g, tag => tag.replace(/:/g, '__c__'))} FROM dummy_table`;
+        let parsedQuery: any;
+        try {
+            parsedQuery = parser.astify(parsable, { database: 'postgresql' });
+        } catch {
+            parsedQuery = parser.astify(parsable);
+        }
+        const top = (Array.isArray(parsedQuery) ? parsedQuery[0] : parsedQuery).columns[0];
+        const alias_name: string = top.as ?? '';
+        // Shapes that cannot take a trailing FILTER: CASE, a cast or arithmetic around an aggregate, an indexed aggregate.
+        const isExpression = ['case', 'cast', 'binary_expr'].includes(top.expr?.type) || !!top.expr?.array_index;
         let columnNames: Set<string> = new Set();
 
         function traverse(node: any) {
-            if (node.type === 'column_ref') {
-                columnNames.add(node.column);
+            if (!node || typeof node !== 'object') return;
+            if (node.type === 'column_ref' && !node.table) {
+                const name = typeof node.column === 'string' ? node.column : node.column?.expr?.value;
+                if (name && name !== 'geometry_target' && name !== 'geometry_source') columnNames.add(name.replace(/__c__/g, ':'));
             }
-            if (node.as) {
-                alias_name = node.as;
-            }
+            if (Array.isArray(node.args)) node.args.forEach(traverse);      // CASE branches
+            if (node.cond) traverse(node.cond);
+            if (node.result) traverse(node.result);
+            if (node.args?.orderby) node.args.orderby.forEach(traverse);    // ARRAY_AGG(x ORDER BY y)
+            if (node.within_group_orderby) node.within_group_orderby.forEach(traverse);
             if (node.left) traverse(node.left);
             if (node.right) traverse(node.right);
             if (node.expr) traverse(node.expr);
@@ -777,11 +826,16 @@ export class SpatialJoinRequestParams extends AbstractDomainEntity {
 
         traverse(parsedQuery);
 
-        let modifiedAggregate = aggregate;
+        // Remove the trailing alias first (whatever its case) so a column rewrite cannot touch it.
+        // An AS inside CAST(... AS type) stays.
+        const aliasPattern = alias_name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        let modifiedAggregate = alias_name
+            ? aggregate.replace(new RegExp(`\\s+as\\s+"?${aliasPattern}"?\\s*$`, 'i'), '')
+            : aggregate;
         let columnNamesReplaced: string[] = [];
         columnNames.forEach(columnName => {
             if (columnName) {
-                const regex = new RegExp(`\\b${columnName}\\b`, 'g');
+                const regex = new RegExp(`(?<![\\w:'])${columnName}\\b`, 'g'); // `id` must not match inside `ext:id`
                 // if (isExtensionFile || columnName.includes('ext:')) {
                 //     columnName = `(source.feature->'properties'->>'${columnName}'::text)`;
                 //     columnNamesReplaced.push(columnName);
@@ -809,14 +863,15 @@ export class SpatialJoinRequestParams extends AbstractDomainEntity {
                     columnName = `(source.feature->'properties'->>'${columnName}'::text)`;
                 }
                 columnNamesReplaced.push(columnName);
-                //remove the alias from the aggregate
-                modifiedAggregate = modifiedAggregate.replace(regex, `${columnName}`).split(' as ')[0];
+                modifiedAggregate = modifiedAggregate.replace(regex, `${columnName}`);
 
             }
         });
 
 
-        return { alias: alias_name || Array.from(columnNames).join('_'), column: columnNamesReplaced, aggregate: modifiedAggregate };
+        // The alias becomes the SQL string literal 'ext:<alias>', so its quotes are escaped.
+        const alias = (alias_name || Array.from(columnNames).join('_')).replace(/'/g, "''");
+        return { alias, column: columnNamesReplaced, aggregate: modifiedAggregate, isExpression };
     }
 
     /**
