@@ -5,6 +5,7 @@ import { Utility } from "../../utility/utility";
 import { QueryConfig } from "pg";
 import { InputException } from "../../exceptions/http/http-exceptions";
 import { PostgresError } from "../../constants/pg-error-constants";
+import dbClient from "../../database/data-source";
 import {
     assertNoRemovedUnionParameters,
     parseUnionConfig,
@@ -64,8 +65,16 @@ export class UnionQueryService extends AbstractOSWBackendRequest {
                     ],
                 }
 
+                const schemaUrl = await this.resolveLatestUnionSchema(
+                    params.tdei_dataset_id_one,
+                    params.tdei_dataset_id_two,
+                );
+
                 await this.process_upload_dataset(params.tdei_dataset_id_one, uploadContext, message, unionQueryConfig,
-                    { jsonOutputs: { report: UNION_REPORT_FILE_NAME } });
+                    {
+                        jsonOutputs: { report: UNION_REPORT_FILE_NAME },
+                        ...(schemaUrl ? { schemaUrl } : {}),
+                    });
                 return resolve(true);
 
             } catch (error: any) {
@@ -81,6 +90,25 @@ export class UnionQueryService extends AbstractOSWBackendRequest {
                 reject(`Error executing query: ${error}`);
             }
         });
+    }
+
+    /** Query `$schema` of both datasets, read the version with a regex, keep the newer URL. */
+    private async resolveLatestUnionSchema(datasetIdOne: string, datasetIdTwo: string): Promise<string | undefined> {
+        const result = await dbClient.query({
+            text: `SELECT tdei_dataset_id, node_info->>'$schema' AS schema
+                   FROM content.dataset
+                   WHERE tdei_dataset_id = $1 OR tdei_dataset_id = $2`,
+            values: [datasetIdOne, datasetIdTwo],
+        });
+
+        const schemaOf = (id: string) => result.rows.find((row: any) => row.tdei_dataset_id === id)?.schema as string | undefined;
+        const schemaOne = schemaOf(datasetIdOne);
+        const schemaTwo = schemaOf(datasetIdTwo);
+        const version = (schema?: string) => parseFloat(schema?.match(/(\d+\.\d+)/)?.[1] ?? '');
+
+        if (!schemaOne) return schemaTwo;
+        if (!schemaTwo) return schemaOne;
+        return version(schemaTwo) > version(schemaOne) ? schemaTwo : schemaOne;
     }
 
 }

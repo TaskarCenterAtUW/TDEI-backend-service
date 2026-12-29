@@ -20,6 +20,12 @@ export interface IProcessUploadOptions {
      * report: { report: "union_report.json" }.
      */
     jsonOutputs?: Record<string, string>;
+    /**
+     * When set, every GeoJSON file is written with this `$schema`, replacing the
+     * value stored on the dataset. Union uses this to stamp the newer of the two
+     * input schemas onto the output.
+     */
+    schemaUrl?: string;
 }
 
 export abstract class AbstractOSWBackendRequest extends AbstractBackendService {
@@ -148,15 +154,18 @@ export abstract class AbstractOSWBackendRequest extends AbstractBackendService {
         });
     }
 
-    private buildAdditionalInfo(info: any): string {
+    private buildAdditionalInfo(info: any, schemaUrl?: string): string {
         const jsonParts: string[] = [];
         if (info) {
             Object.keys(info).forEach((key: any) => {
+                if (schemaUrl && key === '$schema') return;
                 const data = this.getData(info?.[key]);
                 jsonParts.push(data && data != "" ? `"${key}": ${data},` : '');
             });
         }
-        if (!jsonParts.toString().includes('$schema'))
+        if (schemaUrl)
+            jsonParts.push(`"$schema": "${schemaUrl}",`);
+        else if (!jsonParts.toString().includes('$schema'))
             jsonParts.push(`"$schema": "${environment.oswSchemaUrl}",`);
 
         jsonParts.push('"type": "FeatureCollection", "features": [');
@@ -194,7 +203,7 @@ export abstract class AbstractOSWBackendRequest extends AbstractBackendService {
                 datasetResult.rows.forEach((row: any) => {
                     Object.keys(row).forEach((key: any) => {
                         dataObject[key] = {
-                            constJson: this.buildAdditionalInfo(row[key]),
+                            constJson: this.buildAdditionalInfo(row[key], options.schemaUrl),
                             stream: new Readable({ read() { } }),
                             firstFlag: true
                             // file_prefix: `${key}s` // Edges , Nodes, Zones to be used as file name for OSW compatibility
@@ -203,7 +212,7 @@ export abstract class AbstractOSWBackendRequest extends AbstractBackendService {
                 });
                 datasetExtensionResult.rows.forEach((row: any) => {
                     dataObject[row["name"]] = {
-                        constJson: this.buildAdditionalInfo(row["file_meta"]),
+                        constJson: this.buildAdditionalInfo(row["file_meta"], options.schemaUrl),
                         stream: new Readable({ read() { } }),
                         firstFlag: true
                     };

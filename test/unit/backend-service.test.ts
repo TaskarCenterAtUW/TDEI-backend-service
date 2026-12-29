@@ -254,6 +254,23 @@ describe('BackendService', () => {
       messageId: 'your-message-id'
     });
     const unionSql = 'SELECT * FROM content.tdei_union_dataset($1,$2,$3::jsonb)';
+    const schema03 = 'https://sidewalks.washington.edu/opensidewalks/0.3/schema.json';
+    const schema04 = 'https://sidewalks.washington.edu/opensidewalks/0.4/schema.json';
+    const unionExportOptions = (schemaUrl?: string) => ({
+      jsonOutputs: { report: 'union_report.json' },
+      ...(schemaUrl ? { schemaUrl } : {}),
+    });
+    const mockDatasetSchemas = (schemaOne?: string, schemaTwo?: string) =>
+      jest.spyOn(dbClient, 'query').mockResolvedValue({
+        rows: [
+          { tdei_dataset_id: 'dataset-one', schema: schemaOne },
+          { tdei_dataset_id: 'dataset-two', schema: schemaTwo },
+        ],
+      } as any);
+
+    beforeEach(() => {
+      mockDatasetSchemas(schema03, schema03);
+    });
 
     it('should run the union with an empty config when none is given', async () => {
       const message = unionMessage({});
@@ -266,7 +283,33 @@ describe('BackendService', () => {
         expect.any(Object),
         message,
         expect.objectContaining({ text: unionSql, values: ['dataset-one', 'dataset-two', '{}'] }),
-        { jsonOutputs: { report: 'union_report.json' } }
+        unionExportOptions(schema03)
+      );
+    });
+
+    it('should stamp the newer schema when dataset two is 0.4', async () => {
+      mockDatasetSchemas(schema03, schema04);
+      const message = unionMessage({});
+      const processSpy = jest.spyOn(backendService.unionQueryService, 'process_upload_dataset').mockResolvedValueOnce(true);
+
+      await backendService.unionQueryService.executeUnionQuery(message);
+
+      expect(processSpy).toHaveBeenCalledWith(
+        'dataset-one', expect.any(Object), message, expect.any(Object),
+        unionExportOptions(schema04)
+      );
+    });
+
+    it('should stamp the newer schema when dataset one is 0.4', async () => {
+      mockDatasetSchemas(schema04, schema03);
+      const message = unionMessage({});
+      const processSpy = jest.spyOn(backendService.unionQueryService, 'process_upload_dataset').mockResolvedValueOnce(true);
+
+      await backendService.unionQueryService.executeUnionQuery(message);
+
+      expect(processSpy).toHaveBeenCalledWith(
+        'dataset-one', expect.any(Object), message, expect.any(Object),
+        unionExportOptions(schema04)
       );
     });
 
@@ -289,7 +332,7 @@ describe('BackendService', () => {
       expect(processSpy).toHaveBeenCalledWith(
         'dataset-one', expect.any(Object), message,
         expect.objectContaining({ text: unionSql, values: ['dataset-one', 'dataset-two', JSON.stringify(config)] }),
-        { jsonOutputs: { report: 'union_report.json' } }
+        unionExportOptions(schema03)
       );
     });
 
