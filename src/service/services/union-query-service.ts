@@ -92,23 +92,28 @@ export class UnionQueryService extends AbstractOSWBackendRequest {
         });
     }
 
-    /** Query `$schema` of both datasets, read the version with a regex, keep the newer URL. */
+    /** Query `$schema` from every file header of both datasets and keep the newest URL. */
     private async resolveLatestUnionSchema(datasetIdOne: string, datasetIdTwo: string): Promise<string | undefined> {
         const result = await dbClient.query({
-            text: `SELECT tdei_dataset_id, node_info->>'$schema' AS schema
+            text: `SELECT event_info->>'$schema' AS edge_schema,
+                          node_info->>'$schema' AS node_schema,
+                          zone_info->>'$schema' AS zone_schema,
+                          ext_point_info->>'$schema' AS point_schema,
+                          ext_line_info->>'$schema' AS line_schema,
+                          ext_polygon_info->>'$schema' AS polygon_schema
                    FROM content.dataset
                    WHERE tdei_dataset_id = $1 OR tdei_dataset_id = $2`,
             values: [datasetIdOne, datasetIdTwo],
         });
 
-        const schemaOf = (id: string) => result.rows.find((row: any) => row.tdei_dataset_id === id)?.schema as string | undefined;
-        const schemaOne = schemaOf(datasetIdOne);
-        const schemaTwo = schemaOf(datasetIdTwo);
         const version = (schema?: string) => parseFloat(schema?.match(/(\d+\.\d+)/)?.[1] ?? '');
-
-        if (!schemaOne) return schemaTwo;
-        if (!schemaTwo) return schemaOne;
-        return version(schemaTwo) > version(schemaOne) ? schemaTwo : schemaOne;
+        let latest: string | undefined;
+        for (const row of result.rows) {
+            for (const schema of [row.edge_schema, row.node_schema, row.zone_schema, row.point_schema, row.line_schema, row.polygon_schema]) {
+                if (schema && (!latest || version(schema) > version(latest))) latest = schema;
+            }
+        }
+        return latest;
     }
 
 }
