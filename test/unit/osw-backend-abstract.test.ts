@@ -164,6 +164,86 @@ describe('AbstractOSWBackendRequest', () => {
         expect(handleStreamSpy).not.toHaveBeenCalled();
     }, 10000);
 
+    it('should write options.schemaUrl onto GeoJSON headers', async () => {
+        const pool = new Pool();
+        const mockClient: any = await pool.connect();
+        jest.spyOn(dbClient, 'getDbClient').mockResolvedValueOnce(mockClient as PoolClient);
+        jest.spyOn(dbClient, 'releaseDbClient').mockResolvedValueOnce();
+        const schema03 = 'https://sidewalks.washington.edu/opensidewalks/0.3/schema.json';
+        const schema04 = 'https://sidewalks.washington.edu/opensidewalks/0.4/schema.json';
+        jest.spyOn(mockClient, 'query')
+            .mockReturnValueOnce({} as any)
+            .mockReturnValueOnce({
+                rows: [{ edge: { $schema: schema03, dataSource: { name: 'City' } } }]
+            } as any)
+            .mockReturnValueOnce({ rows: [] } as any)
+            .mockReturnValueOnce({ rows: [{ file_name: 'edge', cursor_ref: 'edge_cursor' }] } as any)
+            .mockReturnValueOnce({} as any)
+            .mockReturnValueOnce({} as any);
+
+        const mockStream = new Readable({ read() { } });
+        dbClient.queryStream = jest.fn().mockResolvedValue(mockStream);
+        mockStream.on = jest.fn((event, callback) => {
+            if (event === 'data') {
+                callback({ feature: { type: 'Feature' } });
+            } else if (event === 'end') {
+                callback();
+            }
+            return mockStream;
+        });
+
+        let header = '';
+        jest.spyOn(service, 'handleStreamDataEvent').mockImplementation(async (_data, file_name, dataObject) => {
+            header = dataObject[file_name].constJson;
+        });
+        service.zipAndUpload = jest.fn().mockResolvedValue(undefined);
+
+        await service.process_upload_dataset('tdei_dataset_id', mockUploadContext, mockMessage, mockQueryConfig,
+            { schemaUrl: schema04 });
+
+        expect(header).toContain(`"$schema": "${schema04}"`);
+        expect(header).not.toContain(schema03);
+        expect(header).toContain('"dataSource": {"name":"City"}');
+    }, 10000);
+
+    it('should keep the stored $schema when options.schemaUrl is omitted', async () => {
+        const pool = new Pool();
+        const mockClient: any = await pool.connect();
+        jest.spyOn(dbClient, 'getDbClient').mockResolvedValueOnce(mockClient as PoolClient);
+        jest.spyOn(dbClient, 'releaseDbClient').mockResolvedValueOnce();
+        const schema03 = 'https://sidewalks.washington.edu/opensidewalks/0.3/schema.json';
+        jest.spyOn(mockClient, 'query')
+            .mockReturnValueOnce({} as any)
+            .mockReturnValueOnce({
+                rows: [{ edge: { $schema: schema03 } }]
+            } as any)
+            .mockReturnValueOnce({ rows: [] } as any)
+            .mockReturnValueOnce({ rows: [{ file_name: 'edge', cursor_ref: 'edge_cursor' }] } as any)
+            .mockReturnValueOnce({} as any)
+            .mockReturnValueOnce({} as any);
+
+        const mockStream = new Readable({ read() { } });
+        dbClient.queryStream = jest.fn().mockResolvedValue(mockStream);
+        mockStream.on = jest.fn((event, callback) => {
+            if (event === 'data') {
+                callback({ feature: { type: 'Feature' } });
+            } else if (event === 'end') {
+                callback();
+            }
+            return mockStream;
+        });
+
+        let header = '';
+        jest.spyOn(service, 'handleStreamDataEvent').mockImplementation(async (_data, file_name, dataObject) => {
+            header = dataObject[file_name].constJson;
+        });
+        service.zipAndUpload = jest.fn().mockResolvedValue(undefined);
+
+        await service.process_upload_dataset('tdei_dataset_id', mockUploadContext, mockMessage, mockQueryConfig);
+
+        expect(header).toContain(`"$schema": "${schema03}"`);
+    }, 10000);
+
     it('should roll back the transaction when the query fails', async () => {
         const pool = new Pool();
         const mockClient: any = await pool.connect();
