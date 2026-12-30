@@ -260,11 +260,11 @@ describe('BackendService', () => {
       jsonOutputs: { report: 'union_report.json' },
       ...(schemaUrl ? { schemaUrl } : {}),
     });
-    const mockDatasetSchemas = (schemaOne?: string, schemaTwo?: string) =>
+    const mockDatasetSchemas = (schemaOne?: string, schemaTwo?: string, extraOne: Record<string, string> = {}) =>
       jest.spyOn(dbClient, 'query').mockResolvedValue({
         rows: [
-          { tdei_dataset_id: 'dataset-one', schema: schemaOne },
-          { tdei_dataset_id: 'dataset-two', schema: schemaTwo },
+          { node_schema: schemaOne, edge_schema: schemaOne, ...extraOne },
+          { node_schema: schemaTwo, edge_schema: schemaTwo },
         ],
       } as any);
 
@@ -302,6 +302,19 @@ describe('BackendService', () => {
 
     it('should stamp the newer schema when dataset one is 0.4', async () => {
       mockDatasetSchemas(schema04, schema03);
+      const message = unionMessage({});
+      const processSpy = jest.spyOn(backendService.unionQueryService, 'process_upload_dataset').mockResolvedValueOnce(true);
+
+      await backendService.unionQueryService.executeUnionQuery(message);
+
+      expect(processSpy).toHaveBeenCalledWith(
+        'dataset-one', expect.any(Object), message, expect.any(Object),
+        unionExportOptions(schema04)
+      );
+    });
+
+    it('should pick the newest schema across file headers, not only nodes', async () => {
+      mockDatasetSchemas(schema03, schema03, { line_schema: schema04 });
       const message = unionMessage({});
       const processSpy = jest.spyOn(backendService.unionQueryService, 'process_upload_dataset').mockResolvedValueOnce(true);
 
